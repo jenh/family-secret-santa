@@ -67,4 +67,6 @@ npx -y firebase-tools@latest deploy --only hosting --project your-firebase-proje
 
 ## Credits
 
+Built with **Antigravity (`agy`) + Gemini 4 Hydrogen + Firebase**.
+
 See [credits.md](credits.md) for library, typography, and SVG/asset attributions.

@@ -3,6 +3,7 @@
 This file tracks all third-party libraries, fonts, icons, ideas, and visual assets used in the Family Secret Santa web application.
 
 ## Ideas & Inspiration
+- **Built with** — **Antigravity (`agy`) + Gemini 4 Hydrogen + Firebase**
 - **Macarena Santa Idea** — Suggested by **@sehugg**
 
 ## Libraries & SDKs
