@@ -1,0 +1,664 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following Firestore collections
+// and document structures for the invite-link / anonymous-claim architecture
+// (where invites/{token} is the single source of truth for slot ownership
+// and non-admins never write to participants/{participantId}):
+//
+// Collection: settings (single document: settings/event)
+// Document ID: event
+// Fields:
+//   - title: string (required, 1..100 chars) - Event display title
+//   - budget: string (required, 0..60 chars) - Gift budget label
+//   - exchangeDate: string (required, 0..80 chars) - Gift exchange date label
+//   - notes: string (required, 0..240 chars) - Non-PII family instructions
+//   - allowSpousesToSeeMatches: bool (optional-if-absent for backwards compatibility) - Whether paired spouses can view each other's match
+//   - status: string (required, 'open' | 'drawn') - Current draw state
+//   - drawnAt: timestamp | null (required) - Timestamp when draw was sealed, or null
+//   - participantCount: int (required, 0..500) - Number of active participants
+//   - updatedAt: timestamp (required, == request.time) - Last update timestamp
+//
+// Collection: participants
+// Document ID: {participantId} (random 20-char hex token)
+// Fields (contains PII phone & secret inviteToken - admin-write-only; readable by admin and slot owner):
+//   - id: string (required, 8..64 chars, immutable, == doc id)
+//   - name: string (required, 1..80 chars) - Participant display name
+//   - phone: string (required, 0..30 chars) - Optional phone number for 1-tap SMS
+//   - inviteToken: string (required, 16..64 chars) - Secret 128-bit invite token
+//   - claimedUid: string | null (required, 1..128 chars when non-null) - Initial claim UID ('Add Myself') or null
+//   - spouseId: string | null (optional-if-absent for backwards compatibility; 8..64 chars and != doc id when non-null) - Paired spouse participant ID
+//   - spouseName: string (optional-if-absent for backwards compatibility; 0..80 chars) - Paired spouse display name ('' when unpaired)
+//   - excludedIds: list<string> (required, max 50 items, each string 8..64 chars)
+//   - isParticipating: bool (required) - Whether included in the gift draw
+//   - createdAt: timestamp (required, immutable, == request.time on create)
+//   - updatedAt: timestamp (required, == request.time)
+//
+// Collection: invites
+// Document ID: {token} (random 32-char hex secret token)
+// Fields (get-only by possession of secret token for non-admins; list allowed for admin only):
+//   - token: string (required, 16..64 chars, immutable, == doc id)
+//   - participantId: string (required, 8..64 chars, immutable) - Target participant doc ID
+//   - name: string (required, 1..80 chars, immutable) - Invitee display name
+//   - claimedUid: string | null (required, 1..128 chars when non-null) - Claiming Auth UID (ownership source of truth)
+//   - claimMethod: string (required, 'none' | 'pin' | 'google') - How the invite was claimed
+//   - createdAt: timestamp (required, immutable, == request.time on create)
+//   - updatedAt: timestamp (required, == request.time)
+//
+// Collection: claims
+// Document ID: {uid} (Firebase Auth UID)
+// Fields (maps Auth UID to claimed participantId & inviteToken; readable/writable only by uid):
+//   - participantId: string (required, 8..64 chars) - Claimed participant doc ID
+//   - inviteToken: string (required, 16..64 chars) - Secret invite token used to claim the slot
+//   - updatedAt: timestamp (required, == request.time)
+//
+// Collection: assignments
+// Document ID: {giverParticipantId}
+// Fields (CRITICAL PRIVACY: readable ONLY by claiming UID of giverParticipantId, or their paired spouse when allowSpousesToSeeMatches == true; NO admin read override):
+//   - giverParticipantId: string (required, 8..64 chars, == doc id)
+//   - giverName: string (required, 1..80 chars)
+//   - recipientParticipantId: string (required, 8..64 chars, != giverParticipantId)
+//   - recipientName: string (required, 1..80 chars)
+//   - createdAt: timestamp (required, == request.time)
+//   (Updates permanently disabled; admin may create or delete to reset draw)
+//
+// Collection: wishlists
+// Document ID: {participantId}
+// Fields (readable ONLY by claiming owner or their currently assigned Secret Santa):
+//   - participantId: string (required, 8..64 chars, immutable, == doc id)
+//   - name: string (required, 1..80 chars)
+//   - ideas: string (required, 0..1500 chars)
+//   - sizes: string (required, 0..300 chars)
+//   - avoid: string (required, 0..500 chars)
+//   - links: string (required, 0..1000 chars)
+//   - lastRevealedDrawKey: string (required, 0..64 chars)
+//   - updatedAt: timestamp (required, == request.time)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Default deny: block all access unless explicitly granted below.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the user is authenticated (anonymous session, verified email account, or synthetic PIN account)
+    function isSessionReady() {
+      return request.auth != null &&
+             (('firebase' in request.auth.token &&
+               request.auth.token.firebase is map &&
+               'sign_in_provider' in request.auth.token.firebase &&
+               request.auth.token.firebase.sign_in_provider == 'anonymous') ||
+              ('email_verified' in request.auth.token &&
+               request.auth.token.email_verified == true) ||
+              ('email' in request.auth.token &&
+               request.auth.token.email is string &&
+               request.auth.token.email.matches('^[0-9a-f]{16,64}@pin\\.secretsanta\\.local$')));
+    }
+
+    // Single hardcoded verified-email admin identity (NEVER anonymous)
+    function isAdmin() {
+      return request.auth != null &&
+             'email_verified' in request.auth.token &&
+             request.auth.token.email_verified == true &&
+             'email' in request.auth.token &&
+             request.auth.token.email is string &&
+             request.auth.token.email.lower() == 'organizer@example.com';
+    }
+
+    // Check whether the event roster is open (before draw or after reset)
+    function eventDocIsOpen(evDoc) {
+      return evDoc != null &&
+             'status' in evDoc.data &&
+             evDoc.data.status == 'open';
+    }
+
+    function isEventOpen() {
+      return !exists(/databases/$(database)/documents/settings/event) ||
+             eventDocIsOpen(get(/databases/$(database)/documents/settings/event));
+    }
+
+    // Check whether the organizer has enabled spouse match visibility
+    function eventDocAllowsSpousePeek(evDoc) {
+      return evDoc != null &&
+             'allowSpousesToSeeMatches' in evDoc.data &&
+             evDoc.data.allowSpousesToSeeMatches == true;
+    }
+
+    function spousesCanPeek() {
+      return exists(/databases/$(database)/documents/settings/event) &&
+             eventDocAllowsSpousePeek(get(/databases/$(database)/documents/settings/event));
+    }
+
+    // Validate required fields exist
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate that the document contains only the allowed fields
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Validate that immutable fields have not changed on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate an individual excludedIds element if present at index idx
+    function isValidExcludedIdItem(list, idx) {
+      return list.size() <= idx ||
+             (list[idx] is string &&
+              list[idx].size() >= 8 &&
+              list[idx].size() <= 64);
+    }
+
+    function isValidExcludedIdChunk10(list, offset) {
+      return isValidExcludedIdItem(list, offset) &&
+             isValidExcludedIdItem(list, offset + 1) &&
+             isValidExcludedIdItem(list, offset + 2) &&
+             isValidExcludedIdItem(list, offset + 3) &&
+             isValidExcludedIdItem(list, offset + 4) &&
+             isValidExcludedIdItem(list, offset + 5) &&
+             isValidExcludedIdItem(list, offset + 6) &&
+             isValidExcludedIdItem(list, offset + 7) &&
+             isValidExcludedIdItem(list, offset + 8) &&
+             isValidExcludedIdItem(list, offset + 9);
+    }
+
+    // Validate excludedIds list type, max size (50), and every element (string 8..64 chars)
+    function isValidExcludedIds(list) {
+      return list is list &&
+             list.size() <= 50 &&
+             isValidExcludedIdChunk10(list, 0) &&
+             isValidExcludedIdChunk10(list, 10) &&
+             isValidExcludedIdChunk10(list, 20) &&
+             isValidExcludedIdChunk10(list, 30) &&
+             isValidExcludedIdChunk10(list, 40);
+    }
+
+    // Ownership via invites/{token}: verify invites/$(token).claimedUid == uid
+    function inviteDocClaimedBy(invDoc, uid) {
+      return invDoc != null &&
+             'claimedUid' in invDoc.data &&
+             invDoc.data.claimedUid == uid;
+    }
+
+    function isInviteClaimedBy(token, uid) {
+      return token is string &&
+             token.size() > 0 &&
+             exists(/databases/$(database)/documents/invites/$(token)) &&
+             inviteDocClaimedBy(get(/databases/$(database)/documents/invites/$(token)), uid);
+    }
+
+    // Check whether a fetched participant document's active inviteToken is claimed by uid
+    function participantDocOwnedBy(pDoc, uid) {
+      return pDoc != null &&
+             'inviteToken' in pDoc.data &&
+             isInviteClaimedBy(pDoc.data.inviteToken, uid);
+    }
+
+    // Check whether the caller currently owns participant pid via participants/{pid}.inviteToken -> invites/{token}.claimedUid (4 calls max)
+    function isParticipantOwner(pid) {
+      return isSessionReady() &&
+             pid is string &&
+             pid.size() > 0 &&
+             exists(/databases/$(database)/documents/participants/$(pid)) &&
+             participantDocOwnedBy(get(/databases/$(database)/documents/participants/$(pid)), request.auth.uid);
+    }
+
+    // Check whether the caller owns the participant slot paired as the fetched participant doc's spouse (4 calls max)
+    function participantDocSpouseOwnedBy(pDoc) {
+      return pDoc != null &&
+             'spouseId' in pDoc.data &&
+             pDoc.data.spouseId is string &&
+             pDoc.data.spouseId.size() >= 8 &&
+             isParticipantOwner(pDoc.data.spouseId);
+    }
+
+    // Check assignment read access while fetching participants/$(giverParticipantId) only once (10 calls max worst-case)
+    function canReadAssignmentWithParticipant(giverDoc) {
+      return participantDocOwnedBy(giverDoc, request.auth.uid) ||
+             (spousesCanPeek() && participantDocSpouseOwnedBy(giverDoc));
+    }
+
+    function canReadAssignment(giverParticipantId) {
+      return isSessionReady() &&
+             giverParticipantId is string &&
+             giverParticipantId.size() > 0 &&
+             exists(/databases/$(database)/documents/participants/$(giverParticipantId)) &&
+             canReadAssignmentWithParticipant(get(/databases/$(database)/documents/participants/$(giverParticipantId)));
+    }
+
+    // Wishlist read authorization via claims/$(request.auth.uid) read once (8 calls max worst-case)
+    function participantDocMatchesToken(pDoc, token) {
+      return pDoc != null &&
+             'inviteToken' in pDoc.data &&
+             pDoc.data.inviteToken == token;
+    }
+
+    function isActiveClaim(pid, token, uid) {
+      return exists(/databases/$(database)/documents/participants/$(pid)) &&
+             participantDocMatchesToken(get(/databases/$(database)/documents/participants/$(pid)), token) &&
+             isInviteClaimedBy(token, uid);
+    }
+
+    function assignmentDocHasRecipient(aDoc, recipientId) {
+      return aDoc != null &&
+             'recipientParticipantId' in aDoc.data &&
+             aDoc.data.recipientParticipantId == recipientId;
+    }
+
+    function isAssignmentRecipient(giverId, recipientId) {
+      return exists(/databases/$(database)/documents/assignments/$(giverId)) &&
+             assignmentDocHasRecipient(get(/databases/$(database)/documents/assignments/$(giverId)), recipientId);
+    }
+
+    function claimDocAllowsWishlistRead(claimDoc, targetParticipantId) {
+      return claimDoc != null &&
+             'participantId' in claimDoc.data &&
+             claimDoc.data.participantId is string &&
+             claimDoc.data.participantId.size() >= 8 &&
+             'inviteToken' in claimDoc.data &&
+             claimDoc.data.inviteToken is string &&
+             claimDoc.data.inviteToken.size() >= 16 &&
+             isActiveClaim(claimDoc.data.participantId, claimDoc.data.inviteToken, request.auth.uid) &&
+             (claimDoc.data.participantId == targetParticipantId ||
+              isAssignmentRecipient(claimDoc.data.participantId, targetParticipantId));
+    }
+
+    function canReadWishlist(participantId) {
+      return isSessionReady() &&
+             participantId is string &&
+             participantId.size() > 0 &&
+             exists(/databases/$(database)/documents/claims/$(request.auth.uid)) &&
+             claimDocAllowsWishlistRead(
+               get(/databases/$(database)/documents/claims/$(request.auth.uid)),
+               participantId
+             );
+    }
+
+    // Claim batch/sequential verification helpers for claims/{uid} and invites/{token}
+    function inviteDocMatchesClaim(invDoc, pid, uid) {
+      return invDoc != null &&
+             'participantId' in invDoc.data &&
+             invDoc.data.participantId == pid &&
+             'claimedUid' in invDoc.data &&
+             invDoc.data.claimedUid == uid;
+    }
+
+    function inviteHasClaimedBy(token, pid, uid) {
+      return token is string &&
+             token.size() >= 16 &&
+             token.size() <= 64 &&
+             pid is string &&
+             pid.size() >= 8 &&
+             pid.size() <= 64 &&
+             ((exists(/databases/$(database)/documents/invites/$(token)) &&
+               inviteDocMatchesClaim(get(/databases/$(database)/documents/invites/$(token)), pid, uid)) ||
+              (existsAfter(/databases/$(database)/documents/invites/$(token)) &&
+               inviteDocMatchesClaim(getAfter(/databases/$(database)/documents/invites/$(token)), pid, uid)));
+    }
+
+    function isParticipantTokenActiveForUid(pid, uid) {
+      return exists(/databases/$(database)/documents/participants/$(pid)) &&
+             participantDocOwnedBy(get(/databases/$(database)/documents/participants/$(pid)), uid);
+    }
+
+    // Check whether an existing claims/{uid} pointer is stale (participant missing or its current inviteToken is no longer claimed by uid)
+    function isStaleClaim(uid) {
+      return resource != null &&
+             (!('participantId' in resource.data) ||
+              !(resource.data.participantId is string) ||
+              resource.data.participantId.size() == 0 ||
+              !isParticipantTokenActiveForUid(resource.data.participantId, uid));
+    }
+
+    function claimAfterMatches(claimDoc, pid, token) {
+      return claimDoc != null &&
+             'participantId' in claimDoc.data &&
+             claimDoc.data.participantId == pid &&
+             'inviteToken' in claimDoc.data &&
+             claimDoc.data.inviteToken == token;
+    }
+
+    function participantAfterMatchesInvite(pDoc, token, claimedUid) {
+      return pDoc != null &&
+             'inviteToken' in pDoc.data &&
+             pDoc.data.inviteToken == token &&
+             'claimedUid' in pDoc.data &&
+             pDoc.data.claimedUid == claimedUid;
+    }
+
+    function participantDocTokenDiffers(pDoc, token) {
+      return pDoc != null &&
+             'inviteToken' in pDoc.data &&
+             pDoc.data.inviteToken != token;
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidEventSettings(data) {
+      let allowedFields = [
+        'title',
+        'budget',
+        'exchangeDate',
+        'notes',
+        'allowSpousesToSeeMatches',
+        'status',
+        'drawnAt',
+        'participantCount',
+        'updatedAt'
+      ];
+      let requiredFields = [
+        'title',
+        'budget',
+        'exchangeDate',
+        'notes',
+        'status',
+        'drawnAt',
+        'participantCount',
+        'updatedAt'
+      ];
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(requiredFields) &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 100 &&
+             data.budget is string && data.budget.size() <= 60 &&
+             data.exchangeDate is string && data.exchangeDate.size() <= 80 &&
+             data.notes is string && data.notes.size() <= 240 &&
+             (!('allowSpousesToSeeMatches' in data) || data.allowSpousesToSeeMatches is bool) &&
+             data.status in ['open', 'drawn'] &&
+             (data.drawnAt == null || data.drawnAt is timestamp) &&
+             data.participantCount is int && data.participantCount >= 0 && data.participantCount <= 500 &&
+             data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidParticipant(data, participantId) {
+      let allowedFields = [
+        'id',
+        'name',
+        'phone',
+        'inviteToken',
+        'claimedUid',
+        'spouseId',
+        'spouseName',
+        'excludedIds',
+        'isParticipating',
+        'createdAt',
+        'updatedAt'
+      ];
+      let requiredFields = [
+        'id',
+        'name',
+        'phone',
+        'inviteToken',
+        'claimedUid',
+        'excludedIds',
+        'isParticipating',
+        'createdAt',
+        'updatedAt'
+      ];
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(requiredFields) &&
+             data.id is string && data.id == participantId &&
+             data.id.size() >= 8 && data.id.size() <= 64 &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+             data.phone is string && data.phone.size() <= 30 &&
+             data.inviteToken is string && data.inviteToken.size() >= 16 && data.inviteToken.size() <= 64 &&
+             (data.claimedUid == null || (data.claimedUid is string && data.claimedUid.size() >= 1 && data.claimedUid.size() <= 128)) &&
+             (!('spouseId' in data) || data.spouseId == null || (data.spouseId is string && data.spouseId.size() >= 8 && data.spouseId.size() <= 64 && data.spouseId != participantId)) &&
+             (!('spouseName' in data) || (data.spouseName is string && data.spouseName.size() <= 80)) &&
+             isValidExcludedIds(data.excludedIds) &&
+             data.isParticipating is bool &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidInvite(data, token) {
+      let allowedFields = [
+        'token',
+        'participantId',
+        'name',
+        'claimedUid',
+        'claimMethod',
+        'createdAt',
+        'updatedAt'
+      ];
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             data.token is string && data.token == token &&
+             data.token.size() >= 16 && data.token.size() <= 64 &&
+             data.participantId is string && data.participantId.size() >= 8 && data.participantId.size() <= 64 &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+             (data.claimedUid == null || (data.claimedUid is string && data.claimedUid.size() >= 1 && data.claimedUid.size() <= 128)) &&
+             data.claimMethod is string && data.claimMethod in ['none', 'pin', 'google'] &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidClaim(data) {
+      let allowedFields = [
+        'participantId',
+        'inviteToken',
+        'updatedAt'
+      ];
+      let requiredFields = [
+        'participantId',
+        'inviteToken',
+        'updatedAt'
+      ];
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(requiredFields) &&
+             data.participantId is string && data.participantId.size() >= 8 && data.participantId.size() <= 64 &&
+             data.inviteToken is string && data.inviteToken.size() >= 16 && data.inviteToken.size() <= 64 &&
+             data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidAssignment(data, giverParticipantId) {
+      let allowedFields = [
+        'giverParticipantId',
+        'giverName',
+        'recipientParticipantId',
+        'recipientName',
+        'createdAt'
+      ];
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             data.giverParticipantId is string && data.giverParticipantId == giverParticipantId &&
+             data.giverParticipantId.size() >= 8 && data.giverParticipantId.size() <= 64 &&
+             data.giverName is string && data.giverName.size() >= 1 && data.giverName.size() <= 80 &&
+             data.recipientParticipantId is string &&
+             data.recipientParticipantId.size() >= 8 && data.recipientParticipantId.size() <= 64 &&
+             data.recipientParticipantId != data.giverParticipantId &&
+             data.recipientName is string && data.recipientName.size() >= 1 && data.recipientName.size() <= 80 &&
+             data.createdAt is timestamp && data.createdAt == request.time;
+    }
+
+    function isValidWishlist(data, participantId) {
+      let allowedFields = [
+        'participantId',
+        'name',
+        'ideas',
+        'sizes',
+        'avoid',
+        'links',
+        'lastRevealedDrawKey',
+        'updatedAt'
+      ];
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             data.participantId is string && data.participantId == participantId &&
+             data.participantId.size() >= 8 && data.participantId.size() <= 64 &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+             data.ideas is string && data.ideas.size() <= 1500 &&
+             data.sizes is string && data.sizes.size() <= 300 &&
+             data.avoid is string && data.avoid.size() <= 500 &&
+             data.links is string && data.links.size() <= 1000 &&
+             data.lastRevealedDrawKey is string && data.lastRevealedDrawKey.size() <= 64 &&
+             data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Non-PII shared event settings: readable by any ready session, writable only by admin.
+    match /settings/event {
+      allow read: if isSessionReady();
+      allow create: if isAdmin() && isValidEventSettings(request.resource.data);
+      allow update: if isAdmin() && isValidEventSettings(request.resource.data);
+      allow delete: if false;
+    }
+
+    // Participant roster (contains phone PII and secret inviteToken):
+    // Non-admins NEVER write to participants/{participantId}.
+    // Readable only by admin or the UID that claimed the participant's active invite token.
+    match /participants/{participantId} {
+      allow read: if isAdmin() || isParticipantOwner(participantId);
+
+      allow create: if isAdmin() &&
+                       isEventOpen() &&
+                       isValidParticipant(request.resource.data, participantId) &&
+                       (request.resource.data.claimedUid == null ||
+                        request.resource.data.claimedUid == request.auth.uid) &&
+                       request.resource.data.createdAt == request.time;
+
+      allow update: if isAdmin() &&
+                       isValidParticipant(request.resource.data, participantId) &&
+                       ((isEventOpen() &&
+                         areImmutableFieldsUnchanged(['id', 'createdAt']) &&
+                         (request.resource.data.claimedUid == null ||
+                          ('claimedUid' in resource.data &&
+                           request.resource.data.claimedUid == resource.data.claimedUid))) ||
+                        (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['inviteToken', 'claimedUid', 'updatedAt']) &&
+                         request.resource.data.claimedUid == null &&
+                         'inviteToken' in resource.data &&
+                         request.resource.data.inviteToken != resource.data.inviteToken &&
+                         existsAfter(/databases/$(database)/documents/invites/$(request.resource.data.inviteToken))));
+
+      allow delete: if isAdmin() && isEventOpen();
+    }
+
+    // Secret 128-bit invite tokens (ownership source of truth):
+    // Single-doc get allowed for admin or ready sessions possessing the token;
+    // list allowed ONLY for admin (used by AdminTab to display "Joined ✓").
+    match /invites/{token} {
+      allow get: if isAdmin() || isSessionReady();
+      allow list: if isAdmin();
+
+      allow create: if isAdmin() &&
+                       isValidInvite(request.resource.data, token) &&
+                       request.resource.data.createdAt == request.time &&
+                       existsAfter(/databases/$(database)/documents/participants/$(request.resource.data.participantId)) &&
+                       participantAfterMatchesInvite(
+                         getAfter(/databases/$(database)/documents/participants/$(request.resource.data.participantId)),
+                         token,
+                         request.resource.data.claimedUid
+                       ) &&
+                       ((isEventOpen() &&
+                         ((request.resource.data.claimedUid == null &&
+                           request.resource.data.claimMethod == 'none') ||
+                          (request.resource.data.claimedUid == request.auth.uid &&
+                           request.resource.data.claimMethod == 'google' &&
+                           existsAfter(/databases/$(database)/documents/claims/$(request.auth.uid)) &&
+                           claimAfterMatches(
+                             getAfter(/databases/$(database)/documents/claims/$(request.auth.uid)),
+                             request.resource.data.participantId,
+                             token
+                           )))) ||
+                        (request.resource.data.claimedUid == null &&
+                         request.resource.data.claimMethod == 'none' &&
+                         exists(/databases/$(database)/documents/participants/$(request.resource.data.participantId))));
+
+      allow update: if isSessionReady() &&
+                       isValidInvite(request.resource.data, token) &&
+                       'claimedUid' in resource.data &&
+                       resource.data.claimedUid == null &&
+                       request.resource.data.claimedUid == request.auth.uid &&
+                       request.resource.data.diff(resource.data).affectedKeys().hasOnly(['claimedUid', 'claimMethod', 'updatedAt']) &&
+                       request.resource.data.claimMethod in ['pin', 'google'] &&
+                       request.resource.data.updatedAt == request.time &&
+                       'participantId' in resource.data &&
+                       resource.data.participantId is string &&
+                       resource.data.participantId.size() > 0;
+
+      allow delete: if isAdmin() &&
+                       (isEventOpen() ||
+                        resource == null ||
+                        ('participantId' in resource.data &&
+                         resource.data.participantId is string &&
+                         resource.data.participantId.size() > 0 &&
+                         existsAfter(/databases/$(database)/documents/participants/$(resource.data.participantId)) &&
+                         participantDocTokenDiffers(
+                           getAfter(/databases/$(database)/documents/participants/$(resource.data.participantId)),
+                           token
+                         )));
+    }
+
+    // UID-to-(participantId, inviteToken) claim index:
+    // Readable/writable only by the owning UID, verified against committed or post-batch invites/{token}.
+    match /claims/{uid} {
+      allow read: if isSessionReady() && request.auth.uid == uid;
+
+      allow create: if isSessionReady() &&
+                       request.auth.uid == uid &&
+                       isValidClaim(request.resource.data) &&
+                       inviteHasClaimedBy(
+                         request.resource.data.inviteToken,
+                         request.resource.data.participantId,
+                         uid
+                       );
+
+      allow update: if isSessionReady() &&
+                       request.auth.uid == uid &&
+                       isValidClaim(request.resource.data) &&
+                       isStaleClaim(uid) &&
+                       inviteHasClaimedBy(
+                         request.resource.data.inviteToken,
+                         request.resource.data.participantId,
+                         uid
+                       );
+
+      allow delete: if isSessionReady() &&
+                       request.auth.uid == uid &&
+                       isStaleClaim(uid);
+    }
+
+    // Sealed Secret Santa pairings:
+    // CRITICAL PRIVACY RULE: Read ONLY by the UID that owns giverParticipantId's active invite,
+    // or by their paired spouse when settings/event.allowSpousesToSeeMatches == true (NO admin read override).
+    match /assignments/{giverParticipantId} {
+      allow read: if canReadAssignment(giverParticipantId);
+
+      allow create: if isAdmin() && isValidAssignment(request.resource.data, giverParticipantId);
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    // Private wishlists: readable only by the active slot owner or their assigned Secret Santa;
+    // writable only by the active slot owner.
+    match /wishlists/{participantId} {
+      allow read: if canReadWishlist(participantId);
+
+      allow create: if isParticipantOwner(participantId) &&
+                       isValidWishlist(request.resource.data, participantId);
+
+      allow update: if isParticipantOwner(participantId) &&
+                       isValidWishlist(request.resource.data, participantId) &&
+                       areImmutableFieldsUnchanged(['participantId']);
+
+      allow delete: if false;
+    }
+  }
+}

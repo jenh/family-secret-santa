@@ -1,0 +1,19 @@
+# Dependencies & build output
+node_modules/
+dist/
+.firebase/
+
+# Local environment & project-specific Firebase config / emails
+.env
+.env.*
+!.env.example
+.firebaserc
+firebase.json
+firestore.rules
+src/firebaseConfig.js
+
+# OS & editor files
+.DS_Store
+*.log
+.vscode/
+.idea/
