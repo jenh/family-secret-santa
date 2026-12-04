@@ -186,7 +186,7 @@ export default function MyMatchTab({ eventData, participantDoc, onRefresh }) {
         },
         { merge: true }
       );
-      setWishNotice('Wishlist saved! Only your Secret Santa can see it.');
+      setWishNotice('Wishlist saved! Visible in the app only to you and your Secret Santa.');
     } catch (err) {
       setWishError(err?.message || 'Could not save wishlist.');
     } finally {
@@ -247,7 +247,7 @@ export default function MyMatchTab({ eventData, participantDoc, onRefresh }) {
           <h2 className="card-title">Organizer Mode</h2>
           <p style={{ color: 'var(--muted)', marginBottom: 0 }}>
             You are marked as not participating in this year’s gift draw, so you don’t have a
-            recipient. You still cannot see anyone else’s match!
+            recipient. Matches remain hidden in the organizer UI!
           </p>
         </div>
       ) : eventData?.status !== 'drawn' ? (

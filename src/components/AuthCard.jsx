@@ -169,7 +169,7 @@ export default function AuthCard() {
             Family Secret Santa
           </h1>
           <p className="card-subtitle">
-            Private family gift exchange — not even the organizer can peek at matches.
+            Private family gift exchange — matches stay hidden inside the app so only you unwrap yours.
           </p>
         </div>
 

@@ -373,7 +373,7 @@ export default function InviteClaimCard({
         <div className="privacy-banner" style={{ marginBottom: 18 }}>
           <ShieldCheck size={18} style={{ flexShrink: 0 }} aria-hidden="true" />
           <span>
-            Not even the organizer knows your PIN or can see who you draw.
+            Your PIN keeps your match screen private inside the app so other family members can’t open your link.
           </span>
         </div>
 

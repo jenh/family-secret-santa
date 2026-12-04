@@ -579,9 +579,9 @@ export default function AdminTab({ eventData, user, claimedParticipantId, onEven
       <div className="privacy-banner">
         <Shield size={18} style={{ flexShrink: 0 }} />
         <span>
-          <strong>Blind Admin Guarantee:</strong> Once each person taps their invite link, their
-          spot locks to their device/account. Firestore rules forbid even you as admin from reading
-          anyone else’s match!
+          <strong>In-App Privacy Mode:</strong> Once each person taps their invite link, Firestore
+          client rules hide everyone else’s match and wishlist from the admin UI (on the honor
+          system that you don’t peek in the Firebase Console!).
         </span>
       </div>
 
